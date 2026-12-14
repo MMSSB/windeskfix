@@ -53,9 +53,12 @@ else { $FriendlyOS = "$OSCaption (Build $OSBuild)" }
 # Data & Log Storage Paths
 $AppDataDir = "$env:LOCALAPPDATA\WinFocusAnalyzer"
 if (-not (Test-Path $AppDataDir)) { New-Item -Path $AppDataDir -ItemType Directory -Force | Out-Null }
-$StateFile   = "$AppDataDir\LastFixBaseline.txt"
-$EventLogTxt = "$AppDataDir\FocusEventsHistory.log"
-$StartupRegKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+$StateFile      = "$AppDataDir\LastFixBaseline.txt"
+$EventLogTxt    = "$AppDataDir\FocusEventsHistory.log"
+$InstalledBat   = "$AppDataDir\FocusGuard.bat"
+$InstalledVbs   = "$AppDataDir\LaunchSilent.vbs"
+$StopSignalFile = "$AppDataDir\StopWatcher.flag"
+$StartupRegKey  = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 $StartupRegName = "WinDesktopFocusSilentGuard"
 
 $DetectedIssues = @()
@@ -124,17 +127,46 @@ function Show-AlertPopup($Title, $Message) {
     $notify.Dispose()
 }
 
+function Get-SilentWatcherProcesses {
+    # Matches wscript.exe, cmd.exe, AND orphaned child powershell.exe instances (excluding current UI PID & parent cmd)
+    $myParentPid = (Get-WmiObject Win32_Process -Filter "ProcessId = $PID").ParentProcessId
+    $allWmi = Get-WmiObject Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.ProcessId -ne $myParentPid }
+    $matchedPids = New-Object System.Collections.Generic.List[int]
+
+    foreach ($p in $allWmi) {
+        if ($p.CommandLine -match "SilentMonitor|FocusGuard\.bat|LaunchSilent\.vbs|ReadAllText\(\$env:SCRIPT_PATH\)") {
+            if (-not $matchedPids.Contains([int]$p.ProcessId)) {
+                $matchedPids.Add([int]$p.ProcessId)
+            }
+            $children = $allWmi | Where-Object { $_.ParentProcessId -eq $p.ProcessId }
+            foreach ($c in $children) {
+                if (-not $matchedPids.Contains([int]$c.ProcessId)) {
+                    $matchedPids.Add([int]$c.ProcessId)
+                }
+            }
+        }
+    }
+    return $matchedPids
+}
+
 # ==============================================================================
 # SILENT BACKGROUND MONITOR MODE (Triggered at Windows Startup)
 # ==============================================================================
 if ($ScriptArgs -match "SilentMonitor") {
+    if (Test-Path $StopSignalFile) { Remove-Item $StopSignalFile -Force -ErrorAction SilentlyContinue }
+
     $lastPid = 0
     $lastAppName = "Unknown"
     $lastAlertTime = (Get-Date).AddSeconds(-30)
 
-    "[$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))] Silent Startup Monitor started on $FriendlyOS" | Out-File -FilePath $EventLogTxt -Append
+    "[$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))] Silent Startup Monitor started on $FriendlyOS (PID: $PID)" | Out-File -FilePath $EventLogTxt -Append
 
     while ($true) {
+        if ((Test-Path $StopSignalFile) -or ($null -eq (Get-ItemProperty -Path $StartupRegKey -Name $StartupRegName -ErrorAction SilentlyContinue))) {
+            "[$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))] Silent Startup Monitor stopped cleanly." | Out-File -FilePath $EventLogTxt -Append
+            break
+        }
+
         $hwnd = [WinFocusAndKeys]::GetForegroundWindow()
         $pidOut = 0
         [void][WinFocusAndKeys]::GetWindowThreadProcessId($hwnd, [ref]$pidOut)
@@ -197,9 +229,9 @@ function Draw-Banner {
     Write-Host "  Detected OS: $FriendlyOS  |  Admin Privileges: ACTIVE" -ForegroundColor Green
 
     $isInstalled = (Get-ItemProperty -Path $StartupRegKey -Name $StartupRegName -ErrorAction SilentlyContinue) -ne $null
-    $bgRunning = Get-WmiObject Win32_Process | Where-Object { $_.CommandLine -match "SilentMonitor" }
-    $statusText = if ($isInstalled -and $bgRunning) { "ACTIVE & INSTALLED" } elseif ($isInstalled) { "INSTALLED (Starts on Reboot)" } else { "NOT INSTALLED" }
-    $statusColor = if ($isInstalled) { "Green" } else { "DarkGray" }
+    $bgPids = Get-SilentWatcherProcesses
+    $statusText = if ($isInstalled -and $bgPids.Count -gt 0) { "ACTIVE & INSTALLED ($($bgPids.Count) background process(es))" } elseif ($isInstalled) { "INSTALLED (Starts on Reboot)" } elseif ($bgPids.Count -gt 0) { "RUNNING UNREGISTERED ($($bgPids.Count) process(es) - Press 4 to End Task)" } else { "NOT INSTALLED" }
+    $statusColor = if ($isInstalled) { "Green" } elseif ($bgPids.Count -gt 0) { "Yellow" } else { "DarkGray" }
     Write-Host "  Silent Startup Watcher: " -NoNewline -ForegroundColor Gray
     Write-Host "$statusText" -ForegroundColor $statusColor
     Write-Host ""
@@ -213,7 +245,7 @@ function Show-Menu {
     Write-Host "   [1] Full Smart System Scan & Fixer   (Crashes, Tasks, Browsers, Overlays, Focus Assist & Hacks)" -ForegroundColor Green
     Write-Host "   [2] Live Focus & Hardware Catcher    (Detects apps stealing focus + stuck Win/D/Ctrl/Alt keys)" -ForegroundColor Yellow
     Write-Host "   [3] Install Silent Startup Watcher   (Runs hidden at startup & alerts you with a popup on focus steal)" -ForegroundColor Cyan
-    Write-Host "   [4] Uninstall Silent Startup Watcher (Stops background monitor & removes from Windows startup)" -ForegroundColor DarkYellow
+    Write-Host "   [4] Uninstall Silent Startup Watcher (Stops background monitor & ends all tasks immediately)" -ForegroundColor DarkYellow
     Write-Host "   [5] Export Logs & Diagnostic Report  (Choose folder / Downloads to save .TXT or .HTML report)" -ForegroundColor Magenta
     Write-Host "   [6] Reset Scan Baseline              (Re-scan previously fixed logs & settings)" -ForegroundColor DarkGray
     Write-Host "   [7] Help, Guide & How It Works       (Detailed explanation of all tools, checks & Silent Watcher)" -ForegroundColor White
@@ -251,9 +283,8 @@ function Show-HelpGuide {
     Write-Host "                 with NO black console window on your taskbar." -ForegroundColor White
     Write-Host "     - How     : It copies this tool to '%LocalAppData%\WinFocusAnalyzer\FocusGuard.bat' and launches" -ForegroundColor Gray
     Write-Host "                 it via a hidden VBScript wrapper ('LaunchSilent.vbs') registered in Windows Startup." -ForegroundColor Gray
-    Write-Host "     - Action  : Every 0.3 seconds it checks which window has focus and whether Win/D keys are pressed." -ForegroundColor Gray
-    Write-Host "                 If your screen suddenly drops to the Desktop, it pops up a notification telling you" -ForegroundColor Gray
-    Write-Host "                 whether a background app, popup, or stuck Win+D key caused it, and logs the event." -ForegroundColor Gray
+    Write-Host "     - Stop    : Clicking Option [4] kills the background watcher processes immediately and deletes" -ForegroundColor Gray
+    Write-Host "                 the startup registry key—no Windows restart is required." -ForegroundColor Gray
     Write-Host ""
     Write-Host "  2. WHAT DOES 'FULL SMART SYSTEM SCAN & FIXER' (OPTION 1) CHECK?" -ForegroundColor Green
     Write-Host "     [1/8] Explorer & DWM Crashes : Checks Windows Event Logs for desktop interface crashes." -ForegroundColor Gray
@@ -671,14 +702,17 @@ function Install-StartupWatcher {
     Draw-Banner
     Write-Host "  [INSTALL SILENT STARTUP BACKGROUND WATCHER]" -ForegroundColor Cyan
     Write-Host ""
-    Write-Host "  This will copy the analyzer to: $AppDataDir\FocusGuard.bat" -ForegroundColor White
+    Write-Host "  This will copy the analyzer to: $InstalledBat" -ForegroundColor White
     Write-Host "  and register a silent startup entry so it monitors your PC invisibly on every boot." -ForegroundColor Gray
     Write-Host "  Whenever an app or stuck Win+D key minimizes your screen, a popup alert will tell you what caused it." -ForegroundColor Gray
     Write-Host ""
     $confirm = Read-Host "  Install and start the Silent Background Watcher now? (Y/N)"
     if ($confirm -match "^[Yy]$") {
-        $InstalledBat = "$AppDataDir\FocusGuard.bat"
-        $InstalledVbs = "$AppDataDir\LaunchSilent.vbs"
+        $oldPids = Get-SilentWatcherProcesses
+        foreach ($op in $oldPids) {
+            taskkill.exe /F /T /PID $op 2>$null | Out-Null
+        }
+        if (Test-Path $StopSignalFile) { Remove-Item $StopSignalFile -Force -ErrorAction SilentlyContinue }
 
         Copy-Item -Path $ScriptPath -Destination $InstalledBat -Force
 
@@ -690,6 +724,7 @@ WshShell.Run """$InstalledBat"" -SilentMonitor", 0, False
 
         Set-ItemProperty -Path $StartupRegKey -Name $StartupRegName -Value "wscript.exe `"$InstalledVbs`"" -Force
         Start-Process -FilePath "wscript.exe" -ArgumentList "`"$InstalledVbs`"" -WindowStyle Hidden
+        Start-Sleep -Milliseconds 600
 
         Write-Host "`n  [SUCCESS] Silent Background Watcher is now installed and running!" -ForegroundColor Green
         Write-Host "            It will automatically start every time you turn on Windows." -ForegroundColor White
@@ -705,12 +740,32 @@ function Uninstall-StartupWatcher {
     Draw-Banner
     Write-Host "  [UNINSTALL SILENT STARTUP WATCHER]" -ForegroundColor Yellow
     Write-Host ""
-    $bgProcs = Get-WmiObject Win32_Process | Where-Object { $_.CommandLine -match "SilentMonitor" }
-    foreach ($bp in $bgProcs) {
-        Stop-Process -Id $bp.ProcessId -Force -ErrorAction SilentlyContinue
-    }
+    Write-Host "  [*] Stopping active background watcher processes and removing startup entry..." -ForegroundColor Cyan
+
+    # 1. Create stop flag so any running watcher loop exits immediately on its next 300ms cycle
+    "STOP" | Out-File -FilePath $StopSignalFile -Force -ErrorAction SilentlyContinue
+
+    # 2. Remove Windows Startup Registry Entry
     Remove-ItemProperty -Path $StartupRegKey -Name $StartupRegName -ErrorAction SilentlyContinue
-    Write-Host "  [OK] Silent Background Watcher stopped and removed from Windows Startup." -ForegroundColor Green
+
+    # 3. Force-terminate the entire background process tree (wscript.exe + cmd.exe + orphaned powershell.exe)
+    $bgPids = Get-SilentWatcherProcesses
+    $killedCount = 0
+    foreach ($bp in $bgPids) {
+        taskkill.exe /F /T /PID $bp 2>$null | Out-Null
+        Stop-Process -Id $bp -Force -ErrorAction SilentlyContinue
+        $killedCount++
+    }
+
+    Start-Sleep -Milliseconds 400
+
+    # 4. Clean up installed launcher files (keeps FocusEventsHistory.log intact)
+    if (Test-Path $InstalledVbs) { Remove-Item $InstalledVbs -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $InstalledBat) { Remove-Item $InstalledBat -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $StopSignalFile) { Remove-Item $StopSignalFile -Force -ErrorAction SilentlyContinue }
+
+    Write-Host "  [OK] Silent Background Watcher stopped immediately ($killedCount process(es) terminated)." -ForegroundColor Green
+    Write-Host "  [OK] Removed from Windows Startup. No PC restart is required!" -ForegroundColor Green
     Write-Host ""
     $null = Read-Host "  Press ENTER to return to Main Menu"
     Show-Menu
